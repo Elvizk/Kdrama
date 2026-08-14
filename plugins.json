@@ -1,0 +1,24 @@
+[
+    {
+        "url": "https://raw.githubusercontent.com/Elvizk/Kdrama/builds/KdramaV5.cs3",
+        "status": 1,
+        "version": 509,
+        "name": "KdramaV5",
+        "internalName": "KdramaV5",
+        "authors": [
+            "Elvizk"
+        ],
+        "description": "Korean and Chinese Drama streaming plugin for CloudStream",
+        "fileSize": 711009,
+        "repositoryUrl": "https://github.com/Elvizk/Kdrama",
+        "language": "en",
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "AsianDrama"
+        ],
+        "iconUrl": "https://github.com/SaurabhKaperwan/CSX/raw/refs/heads/master/CineStream/icon.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-16de8361e8ab81ef9afd9fc15bd550c530d394a04979e19848f718a2495e895b"
+    }
+]
