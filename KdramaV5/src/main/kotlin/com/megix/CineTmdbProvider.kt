@@ -8,6 +8,9 @@ import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.megix.CineStreamExtractors.invokeAllSources
 import com.megix.CineStreamExtractors.invokeAnimes
@@ -37,10 +40,10 @@ class CineTmdbProvider: MainAPI() {
         // === MDbList curated lists ===
         "latest-kdrama" to "Latest Kdrama",
         // === Korean Drama (TMDB discover) ===
-        "discover/tv?api_key=$apiKey&with_original_language=ko&with_genres=18&sort_by=primary_release_date.desc" to "Korean Drama - Recent",
+        "discover/tv?api_key=$apiKey&with_original_language=ko&with_genres=18&without_genres=16&with_type=2%7C4&sort_by=first_air_date.desc&first_air_date.lte={TODAY}" to "Korean Drama - Recent",
         "discover/tv?api_key=$apiKey&with_original_language=ko&with_genres=18&sort_by=vote_average.desc&vote_count.gte=200" to "Korean Drama - Top Rated",
         // === Chinese Drama (TMDB discover) ===
-        "discover/tv?api_key=$apiKey&with_original_language=zh&with_genres=18&sort_by=primary_release_date.desc" to "Chinese Drama - Recent",
+        "discover/tv?api_key=$apiKey&with_original_language=zh&with_genres=18&without_genres=16&with_type=2%7C4&sort_by=first_air_date.desc&first_air_date.lte={TODAY}" to "Chinese Drama - Recent",
         "discover/tv?api_key=$apiKey&with_original_language=zh&with_genres=18&sort_by=vote_average.desc&vote_count.gte=200" to "Chinese Drama - Top Rated",
         // === Movies from MDbList ===
         "mdblist/an-kah/popular-korean-movies/items/movie" to "Korean Movies",
@@ -145,11 +148,26 @@ class CineTmdbProvider: MainAPI() {
         }
 
         // === TMDB branch ===
-        val type = if (request.data.contains("/movie")) "movie" else "tv"
-        val json = app.get("$apiUrl/${request.data}&without_keywords=190370|13059|226161|195669&page=$page", timeout = 10000).text
-        val home = tryParseJson<Results>(json)?.results?.mapNotNull { media ->
+        // "Recent" catálogos usan {TODAY}; SimpleDateFormat evita java.time (minSdk 21 sin desugaring).
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val data = request.data.replace("{TODAY}", today)
+        val type = if (data.contains("/movie")) "movie" else "tv"
+
+        val response = app.get(
+            "$apiUrl/$data&without_keywords=190370|13059|226161|195669&page=$page",
+            timeout = 10000
+        )
+        if (response.code == 429) {
+            Log.w("CineTmdb", "TMDB HTTP 429: Rate limit exceeded")
+            return newHomePageResponse(request.name, emptyList())
+        }
+        if (response.code != 200) {
+            throw ErrorLoadingException("TMDB API error: ${response.code}")
+        }
+
+        val home = tryParseJson<Results>(response.text)?.results?.mapNotNull { media ->
             media.toSearchResponse(type)
-        } ?: throw ErrorLoadingException("Invalid Json reponse")
+        } ?: throw ErrorLoadingException("Invalid Json response")
         return newHomePageResponse(request.name, home)
     }
 
