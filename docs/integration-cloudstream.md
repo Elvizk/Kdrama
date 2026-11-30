@@ -4,14 +4,15 @@ Cómo el addon consume la API del backend ListasKdrama (MyDramaList Vanced) y la
 
 ---
 
-## Categorías del provider (7, v492)
+## Categorías del provider (8, v509)
 
 | Categoría | Fuente | Endpoint/Query |
 |-----------|--------|----------------|
 | Latest Kdrama | MyDramaList API (backend propio) | `GET https://mydramalist-vanced.onrender.com/api/kdramas/latest?page={p}&per_page=100` |
-| Korean Drama - Recent | TMDB discover | `discover/tv?with_original_language=ko&with_genres=18&sort_by=primary_release_date.desc` |
+| Korean Drama - Recent | TMDB discover | `discover/tv?with_original_language=ko&with_genres=18&sort_by=first_air_date.desc&first_air_date.lte={TODAY}` |
 | Korean Drama - Top Rated | TMDB discover | `discover/tv?with_original_language=ko&with_genres=18&sort_by=vote_average.desc&vote_count.gte=200` |
-| Chinese Drama - Recent | TMDB discover | `discover/tv?with_original_language=zh&with_genres=18&sort_by=primary_release_date.desc` |
+| Latest Cdrama | MyDramaList API (backend propio) | `GET https://mydramalist-vanced.onrender.com/api/cdrama/latest?page={p}&per_page=100` (singular; `/api/cdramas/latest` → 500) |
+| Chinese Drama - Recent | TMDB discover | `discover/tv?with_original_language=zh&with_genres=18&sort_by=first_air_date.desc&first_air_date.lte={TODAY}` (+ sin BL: `without_keywords=...|289844|384569|365317`) |
 | Chinese Drama - Top Rated | TMDB discover | `discover/tv?with_original_language=zh&with_genres=18&sort_by=vote_average.desc&vote_count.gte=200` |
 | Korean Movies | MDbList | `mdblist/an-kah/popular-korean-movies/items/movie` |
 | Chinese Movies | MDbList | `mdblist/thedeterminist8/chinese-movies/items/movie` (filtrado por `adult`) |
@@ -28,7 +29,9 @@ Respuesta `results[]` (ver sección Architecture de AGENTS.md). El provider mape
 - `tmdb_id` → `Data(id = tmdbId, type = "tv")`
 - `name` → título
 - `poster_path` → `https://image.tmdb.org/t/p/w342{path}`
-- `mdl_rating` → `Score.from10(it)`
+- `mdl_rating` → `Score.from10(it)` (preferido); si falta o es inválido, fallback a `vote_average` del backend (`source=tmdb_only`, MDL caído)
+
+`Latest Cdrama` comparte esta rama: la clave `latest-cdrama` cambia solo el path a `/api/cdrama/latest` (109 items). El item incluye además `category`, `vote_average` y `vote_count`; la ruta `/api/cdramas/latest` (plural) no existe y responde 500.
 
 ### Manejo de errores (código del provider)
 

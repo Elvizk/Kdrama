@@ -44,6 +44,8 @@ class CineTmdbProvider: MainAPI() {
         // === Korean Drama (TMDB discover) ===
         "discover/tv?api_key=$apiKey&with_original_language=ko&with_genres=18&without_genres=16&with_type=2%7C4&sort_by=first_air_date.desc&first_air_date.lte={TODAY}" to "Korean Drama - Recent",
         "discover/tv?api_key=$apiKey&with_original_language=ko&with_genres=18&sort_by=vote_average.desc&vote_count.gte=200" to "Korean Drama - Top Rated",
+        // === Latest CDrama (MyDramaList API) ===
+        "latest-cdrama" to "Latest Cdrama",
         // === Chinese Drama (TMDB discover) ===
         "discover/tv?api_key=$apiKey&with_original_language=zh&with_genres=18&without_genres=16&with_type=2%7C4&sort_by=first_air_date.desc&first_air_date.lte={TODAY}" to "Chinese Drama - Recent",
         "discover/tv?api_key=$apiKey&with_original_language=zh&with_genres=18&sort_by=vote_average.desc&vote_count.gte=200" to "Chinese Drama - Top Rated",
@@ -114,10 +116,11 @@ class CineTmdbProvider: MainAPI() {
             return newHomePageResponse(request.name, home)
         }
 
-        // === Latest Kdrama branch (MyDramaList API) ===
-        if (request.data == "latest-kdrama") {
+        // === Latest Kdrama/Cdrama branch (MyDramaList API) ===
+        if (request.data == "latest-kdrama" || request.data == "latest-cdrama") {
+            val path = if (request.data == "latest-cdrama") "/api/cdrama/latest" else "/api/kdramas/latest"
             val json = app.get(
-                "$mydramaAPI/api/kdramas/latest?page=$page&per_page=100",
+                "$mydramaAPI$path?page=$page&per_page=100",
                 headers = mapOf("x-api-key" to mydramaApiKey),
                 timeout = 15000
             ).text
@@ -142,7 +145,10 @@ class CineTmdbProvider: MainAPI() {
                     TvType.TvSeries
                 ) {
                     this.posterUrl = item.poster_path?.let { "https://image.tmdb.org/t/p/w342$it" }
-                    this.score = item.mdl_rating?.let { Score.from10(it) }
+                    // MDL preferido; si no existe/cayó (tmdb_only), usa vote_average del backend.
+                    val mdl = item.mdl_rating?.takeIf { it in 0.0..10.0 }
+                    val tmdb = item.vote_average?.takeIf { it > 0 }
+                    this.score = (mdl ?: tmdb)?.let { Score.from10(it) }
                 }
             } ?: emptyList()
 

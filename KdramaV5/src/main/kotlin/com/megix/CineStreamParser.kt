@@ -1123,7 +1123,10 @@ data class MyDramaItem(
     val network: String? = null,
     val tags: List<String>? = null,
     val native_title: String? = null,
-    val source: String? = null
+    val source: String? = null,
+    val category: String? = null,
+    val vote_average: Double? = null,
+    val vote_count: Int? = null
 )
 
 data class MyDramaErrorResponse(
