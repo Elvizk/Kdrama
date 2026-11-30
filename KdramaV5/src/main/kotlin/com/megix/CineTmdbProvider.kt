@@ -34,6 +34,8 @@ class CineTmdbProvider: MainAPI() {
         private val apiKey = BuildConfig.TMDB_KEY
         private val traktClientId = BuildConfig.TRAKT_CLIENT_ID
         private val mdblistApiKey = BuildConfig.MDBLIST_API_KEY
+        private const val adultKeywords = "190370|13059|226161|195669"
+        private const val blKeywords = "289844|384569|365317" // boys' love (bl) + variantes
     }
 
     override val mainPage = mainPageOf(
@@ -152,9 +154,12 @@ class CineTmdbProvider: MainAPI() {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val data = request.data.replace("{TODAY}", today)
         val type = if (data.contains("/movie")) "movie" else "tv"
+        // Solo Chinese Drama - Recent excluye BL; un segundo without_keywords= en la URL sería ambiguo.
+        val blExtra = if (data.contains("with_original_language=zh")
+            && data.contains("sort_by=first_air_date")) "|$blKeywords" else ""
 
         val response = app.get(
-            "$apiUrl/$data&without_keywords=190370|13059|226161|195669&page=$page",
+            "$apiUrl/$data&without_keywords=$adultKeywords$blExtra&page=$page",
             timeout = 10000
         )
         if (response.code == 429) {
