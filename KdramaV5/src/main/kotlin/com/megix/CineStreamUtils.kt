@@ -326,12 +326,19 @@ suspend fun mySubtitleCallback(
     url: String,
     subtitleCallback: (SubtitleFile) -> Unit,
     source: String? = null,
+    headers: Map<String, String>? = null,
 ) {
+    val resolvedLang = getLanguage(lang)?.takeIf { it.isNotBlank() }
+        ?: lang?.takeIf { it.isNotBlank() }
+        ?: "Unknown"
+    Log.d(
+        "KdramaSubs",
+        "emit lang=$resolvedLang url=${redactUrl(url)} headers=${headers?.keys?.sorted() ?: emptyList()}"
+    )
     subtitleCallback.invoke(
-        newSubtitleFile(
-            getLanguage(lang) ?: lang ?: "Unknown",
-            url
-        )
+        newSubtitleFile(resolvedLang, url) {
+            if (!headers.isNullOrEmpty()) this.headers = headers
+        }
     )
 }
 
@@ -457,20 +464,79 @@ fun String?.createSlug(): String? {
         ?.lowercase()
 }
 
+private val normNonWord = Regex("[^\\p{L}\\p{N}_]+")
+private val normSpaces = Regex("\\s+")
+private val normMarks = Regex("\\p{M}")
+
 /**
- * Equivalente a `streamlab/core.py::norm_key`: minúsculas, sin diacríticos ni
- * puntuación. `createSlug()` no normaliza títulos vietnamitas
+ * Equivalente a `streamlab/core.py::norm_key`: NFC + minúsculas, pliega
+ * diacríticos latinos y ligaduras (`đ ø ł æ œ ß`) a ASCII y conserva
+ * cirílico/CJK. `createSlug()` no normaliza títulos vietnamitas
  * (`Ý Sếp Là Ý Trời` → `y sep la y troi`), por eso las fuentes StreamLab usan
  * esta función para emparejar títulos con los sitios WP.
  */
 fun normKey(input: String?): String {
     if (input.isNullOrBlank()) return ""
-    val decomposed = Normalizer.normalize(input, Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}"), "")   // marcas combinantes (diacríticos)
-        .replace(Regex("[đĐ]"), "d")    // Đ no se descompone con NFD
-    return decomposed.lowercase(Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ")
+    val raw = Normalizer.normalize(input, Normalizer.Form.NFC)
+        .lowercase(Locale.ROOT)
+        .replace("_", " ")
+        .replace("đ", "d")
+        .replace("ø", "o")
+        .replace("ł", "l")
+        .replace("æ", "ae")
+        .replace("œ", "oe")
+        .replace("ß", "ss")
+    val folded = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val cp = raw.codePointAt(i)
+        if (cp < 128) {
+            folded.append(if (Character.isLetterOrDigit(cp) || cp == ' '.code) cp.toChar() else ' ')
+        } else {
+            val ch = String(Character.toChars(cp))
+            if (!Character.isLetterOrDigit(cp)) {
+                folded.append(' ')
+            } else {
+                val base = normMarks.replace(Normalizer.normalize(ch, Normalizer.Form.NFKD), "")
+                if (base.isNotEmpty() && base.all { c -> c.code < 128 && c.isLetterOrDigit() }) {
+                    folded.append(base)
+                } else {
+                    folded.append(ch)
+                }
+            }
+        }
+        i += Character.charCount(cp)
+    }
+    return folded.toString()
+        .replace(normNonWord, " ")
+        .replace(normSpaces, " ")
         .trim()
+}
+
+private val redactedQueryKeys = setOf(
+    "token", "kkey", "ticket", "sign", "signature", "sig", "key", "api_key", "apikey",
+    "api-key", "auth", "authorization", "password", "secret", "expires", "expiry", "exp",
+    "t", "s", "e", "f",
+)
+
+/** Oculta valores de query firmados/tokens antes de escribirlos en Logcat. */
+fun redactUrl(url: String?): String {
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return ""
+    val q = raw.indexOf('?')
+    if (q < 0) return raw
+    val base = raw.substring(0, q)
+    val query = raw.substring(q + 1).substringBefore('#')
+    val masked = query.split('&').joinToString("&") { part ->
+        val eq = part.indexOf('=')
+        if (eq <= 0) {
+            part
+        } else {
+            val key = part.substring(0, eq)
+            if (key.lowercase(Locale.ROOT) in redactedQueryKeys) "$key=***" else part
+        }
+    }
+    return if (masked.isEmpty()) base else "$base?$masked"
 }
 
 fun quote(s: String): String =
