@@ -333,7 +333,7 @@ suspend fun mySubtitleCallback(
         ?: "Unknown"
     Log.d(
         "KdramaSubs",
-        "emit lang=$resolvedLang url=${redactUrl(url)} headers=${headers?.keys?.sorted() ?: emptyList()}"
+        "emit source=${source ?: "-"} lang=$resolvedLang url=${redactUrl(url)} headers=${headers?.keys?.sorted() ?: emptyList()}"
     )
     subtitleCallback.invoke(
         newSubtitleFile(resolvedLang, url) {

@@ -470,6 +470,8 @@ suspend fun CineStreamExtractors.invokeF5(
                     s.optString("label").ifBlank { data.optString("default_sub_lang") },
                     src,
                     subtitleCallback,
+                    source = "F5",
+                    headers = mapOf("Referer" to "$F5_EMBED_HOST/"),
                 )
             }
         }

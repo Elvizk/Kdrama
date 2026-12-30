@@ -99,6 +99,8 @@ data class KisskhSources(
 data class KisskhSubtitle(
     @param:JsonProperty("src") val src: String?,
     @param:JsonProperty("label") val label: String?,
+    @param:JsonProperty("land") val land: String? = null,
+    @param:JsonProperty("default") val default: Boolean? = null,
 )
 
 //Anilist

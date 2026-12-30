@@ -1574,6 +1574,38 @@ object CineStreamExtractors {
 
     }
 
+    private const val KISSKH_TAG = "Kisskh"
+    private const val KISSKH_ENC_RETRIES = 3
+
+    /**
+     * Clave de enc-dec.app para KissKH (vid/sub): timeout 20 s + 3 intentos.
+     * `enc-dec.app` es inestable (timeouts/5xx intermitentes); nunca debe
+     * bloquear el provider ni tumbar el vídeo si solo fallan los subtítulos.
+     */
+    private suspend fun kisskhEncKey(epsId: Int, kind: String): String? {
+        val text = URLEncoder.encode(epsId.toString(), "UTF-8")
+        val url = "$multiDecryptAPI/enc-kisskh?text=$text&type=$kind"
+        for (attempt in 1..KISSKH_ENC_RETRIES) {
+            try {
+                val res = app.get(url, referer = kissKhAPI, timeout = 20_000L)
+                if (res.code != 200) {
+                    Log.d(KISSKH_TAG, "enc-dec $kind intento $attempt: HTTP ${res.code}")
+                } else {
+                    val key = runCatching { JSONObject(res.text).optString("result") }
+                        .getOrNull()?.trim()
+                    if (!key.isNullOrBlank()) return key
+                    Log.d(KISSKH_TAG, "enc-dec $kind intento $attempt: respuesta sin result")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.d(KISSKH_TAG, "enc-dec $kind intento $attempt falló: ${e.javaClass.simpleName}")
+            }
+            if (attempt < KISSKH_ENC_RETRIES) kotlinx.coroutines.delay(1_000L * attempt)
+        }
+        return null
+    }
+
     suspend fun invokeKisskh(
         title: String? = null,
         year: Int? = null,
@@ -1584,14 +1616,29 @@ object CineStreamExtractors {
     ) {
         val slug = title.createSlug() ?: return
         val type = if (season == null) "2" else "1"
-        val searchResponse = app.get(
-            "$kissKhAPI/api/DramaList/Search?q=${URLEncoder.encode(title, "UTF-8")}&type=$type",
-            referer = "$kissKhAPI/"
-        )
-        if (searchResponse.code != 200) return
-        val res = tryParseJson<ArrayList<KisskhResults>>(searchResponse.text) ?: return
+        val searchResponse = try {
+            app.get(
+                "$kissKhAPI/api/DramaList/Search?q=${URLEncoder.encode(title, "UTF-8")}&type=$type",
+                referer = "$kissKhAPI/",
+                timeout = 15_000L
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(KISSKH_TAG, "search falló: ${e.javaClass.simpleName}")
+            return
+        }
+        if (searchResponse.code != 200) {
+            Log.d(KISSKH_TAG, "search HTTP ${searchResponse.code}")
+            return
+        }
+        val res = tryParseJson<ArrayList<KisskhResults>>(searchResponse.text)
+        if (res == null) {
+            Log.d(KISSKH_TAG, "search sin JSON válido")
+            return
+        }
 
-        Log.d("Kisskh", "resultados: ${res.size}")
+        Log.d(KISSKH_TAG, "resultados: ${res.size}")
 
         val (id, contentTitle) = if (res.size == 1) {
             res.first().id to res.first().title
@@ -1608,86 +1655,147 @@ object CineStreamExtractors {
             data?.id to data?.title
         }
 
-        if (id == null) return
+        if (id == null) {
+            Log.d(KISSKH_TAG, "sin id para «$title»")
+            return
+        }
 
-        Log.d("Kisskh", "id: $id title: $contentTitle")
+        Log.d(KISSKH_TAG, "id: $id title: $contentTitle")
 
-        val detailResponse = app.get(
-            "$kissKhAPI/api/DramaList/Drama/$id?isq=false",
-            referer = "$kissKhAPI/Drama/${getKisskhTitle(contentTitle)}?id=$id"
-        )
-        if (detailResponse.code != 200) return
+        val detailResponse = try {
+            app.get(
+                "$kissKhAPI/api/DramaList/Drama/$id?isq=false",
+                referer = "$kissKhAPI/Drama/${getKisskhTitle(contentTitle)}?id=$id",
+                timeout = 15_000L
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(KISSKH_TAG, "detail falló: ${e.javaClass.simpleName}")
+            return
+        }
+        if (detailResponse.code != 200) {
+            Log.d(KISSKH_TAG, "detail HTTP ${detailResponse.code}")
+            return
+        }
         val resDetail = detailResponse.parsedSafe<KisskhDetail>() ?: return
 
-        Log.d("Kisskh", "episodios: ${resDetail.episodes?.size ?: 0}")
+        Log.d(KISSKH_TAG, "episodios: ${resDetail.episodes?.size ?: 0}")
 
         val epsId =
             if (season == null) resDetail.episodes?.first()?.id else resDetail.episodes?.find { it.number == episode }?.id
-                ?: return
+        if (epsId == null) {
+            Log.d(KISSKH_TAG, "episodio $episode no encontrado")
+            return
+        }
 
-        Log.d("Kisskh", "epsId: $epsId")
+        Log.d(KISSKH_TAG, "epsId: $epsId")
 
-        val epJson = app.get("$multiDecryptAPI/enc-kisskh?text=$epsId&type=vid", referer = kissKhAPI).text
+        val vid_key = kisskhEncKey(epsId, "vid")
+        if (vid_key == null) {
+            Log.d(KISSKH_TAG, "sin clave de vídeo tras $KISSKH_ENC_RETRIES intentos (enc-dec)")
+            return
+        }
+        val encodedVidKey = URLEncoder.encode(vid_key, "UTF-8")
+        val sourcesResponse = try {
+            app.get(
+                "$kissKhAPI/api/DramaList/Episode/$epsId.png?err=false&ts=&time=&kkey=$encodedVidKey",
+                referer = kissKhAPI,
+                timeout = 20_000L
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(KISSKH_TAG, "episode falló: ${e.javaClass.simpleName}")
+            return
+        }
 
-        val vid_key = runCatching { JSONObject(epJson).optString("result") }
-            .getOrNull()?.takeIf { it.isNotBlank() } ?: return
-        val sourcesResponse = app.get(
-            "$kissKhAPI/api/DramaList/Episode/$epsId.png?err=false&ts=&time=&kkey=$vid_key",
-            referer = kissKhAPI
-        )
+        if (sourcesResponse.code != 200) {
+            Log.d(KISSKH_TAG, "episode HTTP ${sourcesResponse.code}")
+            return
+        }
 
-        if (sourcesResponse.code != 200) return
-
-        sourcesResponse.parsedSafe<KisskhSources>()?.let { source ->
-            listOf(source.video, source.thirdParty).safeAmap { link ->
-                // Episodios no estrenados devuelven un countdown en vez de video
-                val safeLink = link?.takeIf {
-                    !it.contains("tickcounter", true) && !it.contains("countdown", true)
-                } ?: return@safeAmap null
-                when {
-                    safeLink.contains(".m3u8") || safeLink.contains(".mp4") -> {
-                        callback.invoke(
-                            newExtractorLink(
-                                "Kisskh",
-                                "Kisskh",
-                                fixUrl(safeLink, kissKhAPI),
-                                INFER_TYPE
-                            ) {
-                                referer = kissKhAPI
-                                quality = Qualities.P720.value
-                                headers = mapOf("Origin" to kissKhAPI)
-                            }
-                        )
-                    }
-
-                    else -> {
-                        val cleanedLink = safeLink.substringBefore("?").takeIf { it.isNotBlank() }
-                            ?: return@safeAmap null
-                        loadSourceNameExtractor(
+        var emitted = 0
+        val source = sourcesResponse.parsedSafe<KisskhSources>()
+        if (source == null) {
+            Log.d(KISSKH_TAG, "episode sin JSON de fuentes")
+            return
+        }
+        val links = listOf(source.video, source.thirdParty).filterNotNull()
+        val countdownOnly = links.isNotEmpty() && links.all {
+            it.contains("tickcounter", true) || it.contains("countdown", true)
+        }
+        if (countdownOnly) {
+            Log.d(KISSKH_TAG, "episodio $episode aún no estrenado (countdown)")
+            return
+        }
+        links.safeAmap { link ->
+            when {
+                link.contains(".m3u8") || link.contains(".mp4") -> {
+                    emitted++
+                    callback.invoke(
+                        newExtractorLink(
                             "Kisskh",
-                            fixUrl(cleanedLink, kissKhAPI),
-                            "$kissKhAPI/",
-                            subtitleCallback,
-                            callback,
-                            Qualities.P720.value
-                        )
-                    }
+                            "Kisskh",
+                            fixUrl(link, kissKhAPI),
+                            INFER_TYPE
+                        ) {
+                            referer = kissKhAPI
+                            quality = Qualities.P720.value
+                            headers = mapOf("Origin" to kissKhAPI)
+                        }
+                    )
+                }
+
+                else -> {
+                    val cleanedLink = link.substringBefore("?").takeIf { it.isNotBlank() }
+                        ?: return@safeAmap null
+                    emitted++
+                    loadSourceNameExtractor(
+                        "Kisskh",
+                        fixUrl(cleanedLink, kissKhAPI),
+                        "$kissKhAPI/",
+                        subtitleCallback,
+                        callback,
+                        Qualities.P720.value
+                    )
                 }
             }
         }
-
-        val subJson = app.get("$multiDecryptAPI/enc-kisskh?text=$epsId&type=sub").text
-
-        val sub_key = runCatching { JSONObject(subJson).optString("result") }
-            .getOrNull()?.takeIf { it.isNotBlank() } ?: return
-
-        val subResponse = app.get("$kissKhAPI/api/Sub/$epsId?kkey=$sub_key", referer = kissKhAPI)
-
-        if (subResponse.code != 200) return
-
-        tryParseJson<List<KisskhSubtitle>>(subResponse.text)?.forEach { sub ->
-            mySubtitleCallback(sub.label ?: return@forEach, sub.src ?: return@forEach, subtitleCallback)
+        if (emitted == 0) {
+            Log.d(KISSKH_TAG, "episodio $episode sin fuentes válidas")
         }
+
+        val sub_key = kisskhEncKey(epsId, "sub")
+        if (sub_key == null) {
+            Log.d(KISSKH_TAG, "subs omitidos: enc-dec sub falló tras $KISSKH_ENC_RETRIES intentos")
+            return
+        }
+        val encodedSubKey = URLEncoder.encode(sub_key, "UTF-8")
+        val subResponse = try {
+            app.get(
+                "$kissKhAPI/api/Sub/$epsId?kkey=$encodedSubKey",
+                referer = kissKhAPI,
+                timeout = 15_000L
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(KISSKH_TAG, "subs falló: ${e.javaClass.simpleName}")
+            return
+        }
+        if (subResponse.code != 200) {
+            Log.d(KISSKH_TAG, "subs HTTP ${subResponse.code}")
+            return
+        }
+        val subs = tryParseJson<List<KisskhSubtitle>>(subResponse.text).orEmpty()
+        Log.d(KISSKH_TAG, "subs: ${subs.size}")
+        subs.forEach { sub ->
+            val subUrl = sub.src?.takeIf { it.isNotBlank() } ?: return@forEach
+            val lang = sub.label?.takeIf { it.isNotBlank() } ?: sub.land
+            mySubtitleCallback(lang, subUrl, subtitleCallback, "Kisskh")
+        }
+        Log.d(KISSKH_TAG, "ok id=$id ep=${episode ?: 1} links=$emitted subs=${subs.size}")
     }
 
     suspend fun invokeTokyoInsider(
