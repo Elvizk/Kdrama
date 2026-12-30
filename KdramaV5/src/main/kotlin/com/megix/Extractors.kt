@@ -1590,10 +1590,12 @@ open class MegaPlay : ExtractorApi() {
                     if (kind != "captions" && kind != "subtitles") return@forEach
                     val file = track.file ?: return@forEach
                     val label = track.label ?: "Unknown"
-                    subtitleCallback(
-                        newSubtitleFile(label, file) {
-                            this.headers = playbackHeaders
-                        }
+                    mySubtitleCallback(
+                        label,
+                        file,
+                        subtitleCallback,
+                        "MegaPlay",
+                        playbackHeaders
                     )
                 }
             } catch (e: Exception) {

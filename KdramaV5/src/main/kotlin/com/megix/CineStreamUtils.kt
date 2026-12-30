@@ -2,6 +2,7 @@ package com.megix
 
 // Cloudstream & NiceHttp
 import com.lagradost.api.Log
+import android.util.Log as AndroidLog
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.APIHolder.unixTimeMS
 import com.lagradost.cloudstream3.utils.*
@@ -220,105 +221,17 @@ fun getSimplifiedTitle(title: String): String {
     return if (result.isEmpty()) "" else "\n$result"
 }
 
-val languageMap = mapOf(
-    "Afrikaans" to listOf("af", "afr"),
-    "Albanian" to listOf("sq", "sqi"),
-    "Amharic" to listOf("am", "amh"),
-    "Arabic" to listOf("ar", "ara"),
-    "Armenian" to listOf("hy", "hye"),
-    "Azerbaijani" to listOf("az", "aze"),
-    "Basque" to listOf("eu", "eus"),
-    "Belarusian" to listOf("be", "bel"),
-    "Bengali" to listOf("bn", "ben"),
-    "Bosnian" to listOf("bs", "bos"),
-    "Bulgarian" to listOf("bg", "bul"),
-    "Catalan" to listOf("ca", "cat"),
-    "Chinese" to listOf("zh", "zho"),
-    "Croatian" to listOf("hr", "hrv"),
-    "Czech" to listOf("cs", "ces"),
-    "Danish" to listOf("da", "dan"),
-    "Dutch" to listOf("nl", "nld"),
-    "English" to listOf("en", "eng"),
-    "Estonian" to listOf("et", "est"),
-    "Filipino" to listOf("tl", "tgl", "fil"),
-    "Finnish" to listOf("fi", "fin"),
-    "French" to listOf("fr", "fra"),
-    "Galician" to listOf("gl", "glg"),
-    "Georgian" to listOf("ka", "kat"),
-    "German" to listOf("de", "deu", "ger"),
-    "Greek" to listOf("el", "ell"),
-    "Gujarati" to listOf("gu", "guj"),
-    "Hebrew" to listOf("he", "heb"),
-    "Hindi" to listOf("hi", "hin"),
-    "Hungarian" to listOf("hu", "hun"),
-    "Icelandic" to listOf("is", "isl"),
-    "Indonesian" to listOf("id", "ind"),
-    "Italian" to listOf("it", "ita"),
-    "Japanese" to listOf("ja", "jpn"),
-    "Kannada" to listOf("kn", "kan"),
-    "Kazakh" to listOf("kk", "kaz"),
-    "Korean" to listOf("ko", "kor"),
-    "Latvian" to listOf("lv", "lav"),
-    "Lithuanian" to listOf("lt", "lit"),
-    "Macedonian" to listOf("mk", "mkd"),
-    "Malay" to listOf("ms", "msa"),
-    "Malayalam" to listOf("ml", "mal"),
-    "Maltese" to listOf("mt", "mlt"),
-    "Marathi" to listOf("mr", "mar"),
-    "Mongolian" to listOf("mn", "mon"),
-    "Nepali" to listOf("ne", "nep"),
-    "Norwegian" to listOf("no", "nor"),
-    "Persian" to listOf("fa", "fas"),
-    "Polish" to listOf("pl", "pol"),
-    "Portuguese" to listOf("pt", "por"),
-    "Punjabi" to listOf("pa", "pan"),
-    "Romanian" to listOf("ro", "ron"),
-    "Russian" to listOf("ru", "rus"),
-    "Serbian" to listOf("sr", "srp"),
-    "Sinhala" to listOf("si", "sin"),
-    "Slovak" to listOf("sk", "slk"),
-    "Slovenian" to listOf("sl", "slv"),
-    "Spanish" to listOf("es", "spa"),
-    "Swahili" to listOf("sw", "swa"),
-    "Swedish" to listOf("sv", "swe"),
-    "Tamil" to listOf("ta", "tam"),
-    "Telugu" to listOf("te", "tel"),
-    "Thai" to listOf("th", "tha"),
-    "Turkish" to listOf("tr", "tur"),
-    "Ukrainian" to listOf("uk", "ukr"),
-    "Urdu" to listOf("ur", "urd"),
-    "Uzbek" to listOf("uz", "uzb"),
-    "Vietnamese" to listOf("vi", "vie"),
-    "Welsh" to listOf("cy", "cym"),
-    "Yiddish" to listOf("yi", "yid")
-)
-
-fun getLanguage(language: String?): String? {
-
-    language ?: return null
-
-    var normalizedLang = if(language.contains("-")) {
-        language.substringBefore("-")
-    } else if(language.contains(" ")) {
-        language.substringBefore(" ")
-    } else if(language.contains("CR_")) {
-        language.substringAfter("CR_")
-    } else {
-        language
+/**
+ * Log del plugin con `android.util.Log` directo: `com.lagradost.api.Log`
+ * no apareció en el Logcat de la app en la QA de v511, mientras que los tags
+ * nativos (`CS3ExoPlayer`, `WebViewResolver`, etc.) sí.
+ */
+fun appLog(tag: String, message: String) {
+    try {
+        AndroidLog.d(tag, message)
+    } catch (_: Throwable) {
+        Log.d(tag, message)
     }
-
-    if(normalizedLang.isBlank()) {
-        normalizedLang =  language
-    }
-
-    val tag = languageMap.entries.find { entry ->
-        entry.value.contains(normalizedLang)
-    }?.key
-
-    if(tag == null) {
-        return normalizedLang
-    }
-    return tag
 }
 
 suspend fun mySubtitleCallback(
@@ -331,7 +244,7 @@ suspend fun mySubtitleCallback(
     val resolvedLang = getLanguage(lang)?.takeIf { it.isNotBlank() }
         ?: lang?.takeIf { it.isNotBlank() }
         ?: "Unknown"
-    Log.d(
+    appLog(
         "KdramaSubs",
         "emit source=${source ?: "-"} lang=$resolvedLang url=${redactUrl(url)} headers=${headers?.keys?.sorted() ?: emptyList()}"
     )
@@ -340,6 +253,29 @@ suspend fun mySubtitleCallback(
             if (!headers.isNullOrEmpty()) this.headers = headers
         }
     )
+}
+
+/**
+ * Dedupe por sesión de `loadLinks`: si dos proveedores (o el mismo dos veces)
+ * emiten la misma URL de subtítulo, solo se entrega la primera a CloudStream.
+ * Los subtítulos transformados reutilizan URL en el loopback por contenido,
+ * así que también quedan cubiertos por esta clave.
+ */
+fun dedupeSubtitleCallback(subtitleCallback: (SubtitleFile) -> Unit): (SubtitleFile) -> Unit {
+    val seenUrls = HashSet<String>()
+    val lock = Any()
+    return { subtitle ->
+        val key = subtitle.url.trim()
+        val first = synchronized(lock) { seenUrls.add(key) }
+        if (first) {
+            subtitleCallback(subtitle)
+        } else {
+            appLog(
+                "KdramaSubs",
+                "duplicado omitido lang=${subtitle.lang} url=${redactUrl(subtitle.url)}"
+            )
+        }
+    }
 }
 
 fun String.getHost(): String {
@@ -521,8 +457,17 @@ private val redactedQueryKeys = setOf(
 
 /** Oculta valores de query firmados/tokens antes de escribirlos en Logcat. */
 fun redactUrl(url: String?): String {
-    val raw = url?.trim().orEmpty()
-    if (raw.isEmpty()) return ""
+    val original = url?.trim().orEmpty()
+    if (original.isEmpty()) return ""
+    // Los subtítulos transformados viven en el loopback con token en la ruta:
+    // nunca debe aparecer completo en Logcat.
+    val raw = if (
+        original.startsWith("http://127.0.0.1:") || original.startsWith("http://localhost:")
+    ) {
+        original.replace(Regex("""/[0-9a-fA-F]{32}\."""), "/***.")
+    } else {
+        original
+    }
     val q = raw.indexOf('?')
     if (q < 0) return raw
     val base = raw.substring(0, q)

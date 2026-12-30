@@ -400,6 +400,7 @@ class CineTmdbProvider: MainAPI() {
 
         val year = res.airedYear ?: res.year
         val seasonYear = res.year ?: res.airedYear
+        val dedupedSubtitleCallback = dedupeSubtitleCallback(subtitleCallback)
 
         runAllAsync(
             {
@@ -425,14 +426,14 @@ class CineTmdbProvider: MainAPI() {
                         null,
                         null,
                     ),
-                    subtitleCallback,
+                    dedupedSubtitleCallback,
                     callback
                 )
             },
             {
                 if (res.isAnime) {
                     val (aniId, malId) = convertTmdbToAnimeId(res.title, res.date, res.airedDate, if (res.season == null) TvType.AnimeMovie else TvType.Anime)
-                    invokeAnimes(malId, aniId, res.episode, res.airedYear, "imdb", subtitleCallback, callback)
+                    invokeAnimes(malId, aniId, res.episode, res.airedYear, "imdb", dedupedSubtitleCallback, callback)
                 }
             }
         )

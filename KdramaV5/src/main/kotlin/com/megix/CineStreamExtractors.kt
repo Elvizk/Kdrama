@@ -23,6 +23,7 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 
 // Java Security, IO, & Encoding
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
@@ -32,12 +33,14 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 import com.megix.settings.Settings
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 object CineStreamExtractors {
 
@@ -1226,38 +1229,258 @@ object CineStreamExtractors {
         }
     }
 
+    private const val STREMIO_SUBS_TAG = "StremioSubs"
+    private const val SUBTITLE_PIPELINE_TIMEOUT_MS = 15_000L
+    private const val SUBTITLE_FETCH_TIMEOUT_MS = 8_000L
+    private const val STREMIO_MAX_PER_LANGUAGE = 2
+    private const val STREMIO_OPENSUBTITLES_URL =
+        "https://opensubtitles.stremio.homes/en|hi|de|ar|tr|es|ta|te|ru|ko/ai-translated=true|from=all|auto-adjustment=true"
+    private const val STREMIO_SUBSENSE_BASE = "https://subsense.nepiraw.com"
+    private val STREMIO_SUBSENSE_LANGS = listOf("eng", "hin", "tam", "spa", "ara")
+
+    private val stremioSubsenseUserId: String by lazy {
+        val alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+        val rng = SecureRandom()
+        buildString {
+            repeat(8) { append(alphabet[rng.nextInt(alphabet.length)]) }
+        }
+    }
+
+    private data class PreparedSubtitle(
+        val lang: String?,
+        val url: String,
+        val headers: Map<String, String>? = null,
+    )
+
+    private data class StremioCandidate(
+        val lang: String,
+        val url: String,
+    )
+
+    /**
+     * SubSense exige `{userId 8 chars}-{config JSON URL-encoded}`. La URL vieja
+     * (`n0tcjfba-{json crudo}`) devolvía 403 de Cloudflare aunque el addon sigue vivo.
+     */
+    private fun stremioSubsenseBaseUrl(): String {
+        val languages = JSONArray()
+        STREMIO_SUBSENSE_LANGS.forEach { languages.put(it) }
+        val config = JSONObject()
+            .put("languages", languages)
+            .put("maxSubtitles", STREMIO_MAX_PER_LANGUAGE)
+            .toString()
+        return "$STREMIO_SUBSENSE_BASE/$stremioSubsenseUserId-${URLEncoder.encode(config, "UTF-8")}"
+    }
+
+    /**
+     * Descarga acotada a [SubtitleProcessor.MAX_INPUT_BYTES]. Lee el body una
+     * sola vez (NiceResponse consume el stream en `.text`), por eso no se usa `.text`.
+     */
+    private suspend fun fetchSubtitleBytes(
+        url: String,
+        headers: Map<String, String>,
+        logTag: String,
+    ): ByteArray? {
+        val response = try {
+            app.get(url, headers = headers, timeout = SUBTITLE_FETCH_TIMEOUT_MS)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            appLog(logTag, "fetch falló url=${redactUrl(url)} motivo=${e.javaClass.simpleName}")
+            return null
+        }
+        if (response.code != 200) {
+            response.body.close()
+            appLog(logTag, "fetch url=${redactUrl(url)} HTTP ${response.code}")
+            return null
+        }
+        val body = response.body
+        return try {
+            body.use { responseBody ->
+                val stream = responseBody.byteStream()
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    total += read
+                    if (total > SubtitleProcessor.MAX_INPUT_BYTES) {
+                        appLog(
+                            logTag,
+                            "fetch descartado url=${redactUrl(url)} motivo=tamano>${SubtitleProcessor.MAX_INPUT_BYTES}"
+                        )
+                        return@use null
+                    }
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            appLog(logTag, "fetch falló url=${redactUrl(url)} motivo=${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /**
+     * Descarga + valida/transforma un subtítulo. Si es texto plano válido se
+     * emite la URL original; si hubo transformación (ZIP/AES/charset) se publica
+     * en el loopback. Cualquier fallo se descarta con log y nunca se emite basura.
+     */
+    private suspend fun processSubtitleCandidate(
+        logTag: String,
+        source: String,
+        lang: String?,
+        sourceUrl: String,
+        headers: Map<String, String>? = null,
+    ): PreparedSubtitle? {
+        val raw = fetchSubtitleBytes(sourceUrl, headers ?: emptyMap(), logTag) ?: return null
+        val langLabel = getLanguage(lang) ?: lang?.takeIf { it.isNotBlank() } ?: "Unknown"
+        return when (val result = SubtitleProcessor.process(raw, lang)) {
+            is SubtitleProcessResult.Rejected -> {
+                appLog(
+                    logTag,
+                    "sub descartado source=$source lang=$langLabel motivo=${result.reason} url=${redactUrl(sourceUrl)}"
+                )
+                null
+            }
+
+            is SubtitleProcessResult.Ready -> {
+                if (!result.transformed) {
+                    appLog(
+                        logTag,
+                        "sub ok source=$source lang=$langLabel modo=directo formato=${result.format.ext} url=${redactUrl(sourceUrl)}"
+                    )
+                    PreparedSubtitle(lang, sourceUrl, headers)
+                } else {
+                    val localUrl = SubtitleLocalServer.publish(result.text, result.format)
+                    if (localUrl == null) {
+                        appLog(
+                            logTag,
+                            "sub descartado source=$source lang=$langLabel motivo=loopback:${SubtitleLocalServer.lastError ?: "no_disponible"} url=${redactUrl(sourceUrl)}"
+                        )
+                        null
+                    } else {
+                        appLog(
+                            logTag,
+                            "sub ok source=$source lang=$langLabel modo=local formato=${result.format.ext} note=${result.note.ifBlank { "-" }} url=${redactUrl(sourceUrl)}"
+                        )
+                        PreparedSubtitle(lang, localUrl, null)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun processStremioAddon(
+        addonName: String,
+        baseUrl: String,
+        imdbId: String,
+        season: Int?,
+        episode: Int?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emitMutex: Mutex,
+    ) {
+        val endpoint = if (season != null) {
+            "$baseUrl/subtitles/series/$imdbId:$season:${episode ?: 1}.json"
+        } else {
+            "$baseUrl/subtitles/movie/$imdbId.json"
+        }
+
+        val json = try {
+            val response = app.get(
+                endpoint,
+                headers = mapOf("Accept" to "application/json, text/plain, */*"),
+                timeout = SUBTITLE_FETCH_TIMEOUT_MS,
+            )
+            if (response.code != 200) {
+                response.body.close()
+                appLog(STREMIO_SUBS_TAG, "addon=$addonName HTTP ${response.code}; se omite")
+                return
+            }
+            response.text
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            appLog(STREMIO_SUBS_TAG, "addon=$addonName falló: ${e.javaClass.simpleName}")
+            return
+        }
+
+        val response = tryParseJson<StremioSubtitleResponse>(json)
+        if (response == null) {
+            appLog(STREMIO_SUBS_TAG, "addon=$addonName JSON inválido")
+            return
+        }
+
+        val grouped = LinkedHashMap<String, MutableList<StremioCandidate>>()
+        for (item in response.subtitles) {
+            val lang = item.lang?.takeIf { it.isNotBlank() }
+                ?: item.lang_code?.takeIf { it.isNotBlank() }
+                ?: continue
+            val fileUrl = item.url?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                ?: continue
+            val key = (getLanguage(lang) ?: lang).lowercase(Locale.ROOT)
+            grouped.getOrPut(key) { mutableListOf() }.add(StremioCandidate(lang, fileUrl))
+        }
+
+        val candidates = grouped.values.flatMap { it.take(STREMIO_MAX_PER_LANGUAGE) }
+        if (candidates.isEmpty()) {
+            appLog(STREMIO_SUBS_TAG, "addon=$addonName sin candidatos")
+            return
+        }
+        appLog(STREMIO_SUBS_TAG, "addon=$addonName candidatos=${candidates.size} (máx $STREMIO_MAX_PER_LANGUAGE por idioma)")
+
+        candidates.safeAmap(concurrency = 6) { candidate ->
+            val prepared = processSubtitleCandidate(
+                logTag = STREMIO_SUBS_TAG,
+                source = "StremioSubs:$addonName",
+                lang = candidate.lang,
+                sourceUrl = candidate.url,
+            ) ?: return@safeAmap null
+            emitMutex.withLock {
+                mySubtitleCallback(prepared.lang, prepared.url, subtitleCallback, "StremioSubs", prepared.headers)
+            }
+            true
+        }
+    }
+
     suspend fun invokeStremioSubtitles(
         imdbId: String? = null,
         season: Int? = null,
         episode: Int? = null,
         subtitleCallback: (SubtitleFile) -> Unit,
     ) {
-        val subsUrls = listOf(
-            "https://opensubtitles.stremio.homes/en|hi|de|ar|tr|es|ta|te|ru|ko/ai-translated=true|from=all|auto-adjustment=true",
-            """https://subsense.nepiraw.com/n0tcjfba-{"languages":["en","hi","ta","es","ar"],"maxSubtitles":10}"""
+        val imdb = imdbId?.trim().orEmpty()
+        if (imdb.isBlank()) {
+            appLog(STREMIO_SUBS_TAG, "sin imdbId; se omite")
+            return
+        }
+
+        val addons = listOf(
+            "OpenSubtitles" to STREMIO_OPENSUBTITLES_URL,
+            "SubSense" to stremioSubsenseBaseUrl(),
         )
-
-        subsUrls.safeAmap { subUrl ->
-            try {
-                val url = if(season != null) {
-                    subUrl + "/subtitles/series/$imdbId:$season:$episode.json"
-                } else {
-                    subUrl + "/subtitles/movie/$imdbId.json"
-                }
-
-                val json = app.get(url).text
-                val subtitleResponse = parseJson<StremioSubtitleResponse>(json)
-
-                subtitleResponse.subtitles.forEach {
-                    val lang = it.lang ?: it.lang_code
-                    val fileUrl = it.url
-                    if(lang != null && fileUrl != null) {
-                        mySubtitleCallback(lang, fileUrl, subtitleCallback)
-                    }
-                }
-            } catch (e: Exception) {
-                println("Error fetching/parsing subtitle from: $subUrl - ${e.message}")
+        val emitMutex = Mutex()
+        val finished = withTimeoutOrNull(SUBTITLE_PIPELINE_TIMEOUT_MS) {
+            addons.safeAmap(concurrency = 2) { (addonName, baseUrl) ->
+                processStremioAddon(
+                    addonName = addonName,
+                    baseUrl = baseUrl,
+                    imdbId = imdb,
+                    season = season,
+                    episode = episode,
+                    subtitleCallback = subtitleCallback,
+                    emitMutex = emitMutex,
+                )
             }
+        }
+        if (finished == null) {
+            appLog(
+                STREMIO_SUBS_TAG,
+                "timeout ${SUBTITLE_PIPELINE_TIMEOUT_MS}ms; se conservan los subtítulos ya emitidos"
+            )
         }
     }
 
@@ -1564,11 +1787,11 @@ object CineStreamExtractors {
         }
 
         playbackData.track.forEach { subtitle ->
-            subtitleCallback.invoke(
-                newSubtitleFile(
-                    subtitle.name,
-                    subtitle.file
-                )
+            mySubtitleCallback(
+                subtitle.name,
+                subtitle.file,
+                subtitleCallback,
+                "Onetouchtv"
             )
         }
 
@@ -1589,17 +1812,17 @@ object CineStreamExtractors {
             try {
                 val res = app.get(url, referer = kissKhAPI, timeout = 20_000L)
                 if (res.code != 200) {
-                    Log.d(KISSKH_TAG, "enc-dec $kind intento $attempt: HTTP ${res.code}")
+                    appLog(KISSKH_TAG, "enc-dec $kind intento $attempt: HTTP ${res.code}")
                 } else {
                     val key = runCatching { JSONObject(res.text).optString("result") }
                         .getOrNull()?.trim()
                     if (!key.isNullOrBlank()) return key
-                    Log.d(KISSKH_TAG, "enc-dec $kind intento $attempt: respuesta sin result")
+                    appLog(KISSKH_TAG, "enc-dec $kind intento $attempt: respuesta sin result")
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.d(KISSKH_TAG, "enc-dec $kind intento $attempt falló: ${e.javaClass.simpleName}")
+                appLog(KISSKH_TAG, "enc-dec $kind intento $attempt falló: ${e.javaClass.simpleName}")
             }
             if (attempt < KISSKH_ENC_RETRIES) kotlinx.coroutines.delay(1_000L * attempt)
         }
@@ -1625,20 +1848,20 @@ object CineStreamExtractors {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.d(KISSKH_TAG, "search falló: ${e.javaClass.simpleName}")
+            appLog(KISSKH_TAG, "search falló: ${e.javaClass.simpleName}")
             return
         }
         if (searchResponse.code != 200) {
-            Log.d(KISSKH_TAG, "search HTTP ${searchResponse.code}")
+            appLog(KISSKH_TAG, "search HTTP ${searchResponse.code}")
             return
         }
         val res = tryParseJson<ArrayList<KisskhResults>>(searchResponse.text)
         if (res == null) {
-            Log.d(KISSKH_TAG, "search sin JSON válido")
+            appLog(KISSKH_TAG, "search sin JSON válido")
             return
         }
 
-        Log.d(KISSKH_TAG, "resultados: ${res.size}")
+        appLog(KISSKH_TAG, "resultados: ${res.size}")
 
         val (id, contentTitle) = if (res.size == 1) {
             res.first().id to res.first().title
@@ -1656,11 +1879,11 @@ object CineStreamExtractors {
         }
 
         if (id == null) {
-            Log.d(KISSKH_TAG, "sin id para «$title»")
+            appLog(KISSKH_TAG, "sin id para «$title»")
             return
         }
 
-        Log.d(KISSKH_TAG, "id: $id title: $contentTitle")
+        appLog(KISSKH_TAG, "id: $id title: $contentTitle")
 
         val detailResponse = try {
             app.get(
@@ -1671,29 +1894,29 @@ object CineStreamExtractors {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.d(KISSKH_TAG, "detail falló: ${e.javaClass.simpleName}")
+            appLog(KISSKH_TAG, "detail falló: ${e.javaClass.simpleName}")
             return
         }
         if (detailResponse.code != 200) {
-            Log.d(KISSKH_TAG, "detail HTTP ${detailResponse.code}")
+            appLog(KISSKH_TAG, "detail HTTP ${detailResponse.code}")
             return
         }
         val resDetail = detailResponse.parsedSafe<KisskhDetail>() ?: return
 
-        Log.d(KISSKH_TAG, "episodios: ${resDetail.episodes?.size ?: 0}")
+        appLog(KISSKH_TAG, "episodios: ${resDetail.episodes?.size ?: 0}")
 
         val epsId =
             if (season == null) resDetail.episodes?.first()?.id else resDetail.episodes?.find { it.number == episode }?.id
         if (epsId == null) {
-            Log.d(KISSKH_TAG, "episodio $episode no encontrado")
+            appLog(KISSKH_TAG, "episodio $episode no encontrado")
             return
         }
 
-        Log.d(KISSKH_TAG, "epsId: $epsId")
+        appLog(KISSKH_TAG, "epsId: $epsId")
 
         val vid_key = kisskhEncKey(epsId, "vid")
         if (vid_key == null) {
-            Log.d(KISSKH_TAG, "sin clave de vídeo tras $KISSKH_ENC_RETRIES intentos (enc-dec)")
+            appLog(KISSKH_TAG, "sin clave de vídeo tras $KISSKH_ENC_RETRIES intentos (enc-dec)")
             return
         }
         val encodedVidKey = URLEncoder.encode(vid_key, "UTF-8")
@@ -1706,19 +1929,19 @@ object CineStreamExtractors {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.d(KISSKH_TAG, "episode falló: ${e.javaClass.simpleName}")
+            appLog(KISSKH_TAG, "episode falló: ${e.javaClass.simpleName}")
             return
         }
 
         if (sourcesResponse.code != 200) {
-            Log.d(KISSKH_TAG, "episode HTTP ${sourcesResponse.code}")
+            appLog(KISSKH_TAG, "episode HTTP ${sourcesResponse.code}")
             return
         }
 
         var emitted = 0
         val source = sourcesResponse.parsedSafe<KisskhSources>()
         if (source == null) {
-            Log.d(KISSKH_TAG, "episode sin JSON de fuentes")
+            appLog(KISSKH_TAG, "episode sin JSON de fuentes")
             return
         }
         val links = listOf(source.video, source.thirdParty).filterNotNull()
@@ -1726,7 +1949,7 @@ object CineStreamExtractors {
             it.contains("tickcounter", true) || it.contains("countdown", true)
         }
         if (countdownOnly) {
-            Log.d(KISSKH_TAG, "episodio $episode aún no estrenado (countdown)")
+            appLog(KISSKH_TAG, "episodio $episode aún no estrenado (countdown)")
             return
         }
         links.safeAmap { link ->
@@ -1763,39 +1986,60 @@ object CineStreamExtractors {
             }
         }
         if (emitted == 0) {
-            Log.d(KISSKH_TAG, "episodio $episode sin fuentes válidas")
+            appLog(KISSKH_TAG, "episodio $episode sin fuentes válidas")
         }
 
-        val sub_key = kisskhEncKey(epsId, "sub")
-        if (sub_key == null) {
-            Log.d(KISSKH_TAG, "subs omitidos: enc-dec sub falló tras $KISSKH_ENC_RETRIES intentos")
-            return
+        val emitMutex = Mutex()
+        var emittedSubs = 0
+        val subsFinished = withTimeoutOrNull(SUBTITLE_PIPELINE_TIMEOUT_MS) {
+            val sub_key = kisskhEncKey(epsId, "sub")
+            if (sub_key == null) {
+                appLog(KISSKH_TAG, "subs omitidos: enc-dec sub falló tras $KISSKH_ENC_RETRIES intentos")
+                return@withTimeoutOrNull
+            }
+            val encodedSubKey = URLEncoder.encode(sub_key, "UTF-8")
+            val subResponse = try {
+                app.get(
+                    "$kissKhAPI/api/Sub/$epsId?kkey=$encodedSubKey",
+                    referer = kissKhAPI,
+                    timeout = 15_000L
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                appLog(KISSKH_TAG, "subs falló: ${e.javaClass.simpleName}")
+                return@withTimeoutOrNull
+            }
+            if (subResponse.code != 200) {
+                subResponse.body.close()
+                appLog(KISSKH_TAG, "subs HTTP ${subResponse.code}")
+                return@withTimeoutOrNull
+            }
+            val subs = tryParseJson<List<KisskhSubtitle>>(subResponse.text).orEmpty()
+            appLog(KISSKH_TAG, "subs: ${subs.size}")
+            if (subs.isEmpty()) return@withTimeoutOrNull
+
+            subs.safeAmap(concurrency = 4) { sub ->
+                val subUrl = sub.src?.takeIf { it.isNotBlank() } ?: return@safeAmap null
+                val lang = sub.label?.takeIf { it.isNotBlank() } ?: sub.land
+                val prepared = processSubtitleCandidate(
+                    logTag = KISSKH_TAG,
+                    source = "Kisskh",
+                    lang = lang,
+                    sourceUrl = subUrl,
+                ) ?: return@safeAmap null
+                emitMutex.withLock {
+                    mySubtitleCallback(prepared.lang, prepared.url, subtitleCallback, "Kisskh", prepared.headers)
+                    emittedSubs++
+                }
+                true
+            }
+            Unit
         }
-        val encodedSubKey = URLEncoder.encode(sub_key, "UTF-8")
-        val subResponse = try {
-            app.get(
-                "$kissKhAPI/api/Sub/$epsId?kkey=$encodedSubKey",
-                referer = kissKhAPI,
-                timeout = 15_000L
-            )
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d(KISSKH_TAG, "subs falló: ${e.javaClass.simpleName}")
-            return
+        if (subsFinished == null) {
+            appLog(KISSKH_TAG, "subs timeout ${SUBTITLE_PIPELINE_TIMEOUT_MS}ms; se conservan los ya emitidos")
         }
-        if (subResponse.code != 200) {
-            Log.d(KISSKH_TAG, "subs HTTP ${subResponse.code}")
-            return
-        }
-        val subs = tryParseJson<List<KisskhSubtitle>>(subResponse.text).orEmpty()
-        Log.d(KISSKH_TAG, "subs: ${subs.size}")
-        subs.forEach { sub ->
-            val subUrl = sub.src?.takeIf { it.isNotBlank() } ?: return@forEach
-            val lang = sub.label?.takeIf { it.isNotBlank() } ?: sub.land
-            mySubtitleCallback(lang, subUrl, subtitleCallback, "Kisskh")
-        }
-        Log.d(KISSKH_TAG, "ok id=$id ep=${episode ?: 1} links=$emitted subs=${subs.size}")
+        appLog(KISSKH_TAG, "ok id=$id ep=${episode ?: 1} links=$emitted subs=$emittedSubs")
     }
 
     suspend fun invokeTokyoInsider(
@@ -3164,7 +3408,7 @@ object CineStreamExtractors {
                     val sub = subs.getJSONObject(i)
                     val subLang = sub.optString("lang", "Unknown")
                     val subUrl = sub.optString("url")
-                    if (subUrl.isNotBlank()) subtitleCallback(newSubtitleFile(subLang, subUrl))
+                    if (subUrl.isNotBlank()) mySubtitleCallback(subLang, subUrl, subtitleCallback, "Vidzee")
                 }
 
             } catch (e: Exception) {
@@ -4676,7 +4920,9 @@ object CineStreamExtractors {
                     ?: queryParams["c1_label"]
                     ?: "English"
 
-                if(subtitleUrl != null) subtitleCallback(newSubtitleFile(subtitleLang, subtitleUrl))
+                subtitleUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                    mySubtitleCallback(subtitleLang, url, subtitleCallback, "Animedao")
+                }
 
                 loadCustomExtractor("Animedao[$type] $server", rawUrl, "$animedaoAPI/", subtitleCallback, callback)
             }
@@ -4754,12 +5000,15 @@ object CineStreamExtractors {
         }
 
         res.default_subs?.amap { sub ->
-            if (!sub.url.isNullOrBlank()) {
-                subtitleCallback.invoke(
-                    newSubtitleFile(
-                        sub.lang ?: sub.code ?: "Unknown",
-                        sub.url
-                    )
+            val subUrl = sub.url
+            if (!subUrl.isNullOrBlank()) {
+                mySubtitleCallback(
+                    sub.lang?.takeIf { it.isNotBlank() }
+                        ?: sub.code?.takeIf { it.isNotBlank() }
+                        ?: "Unknown",
+                    subUrl,
+                    subtitleCallback,
+                    "VaPlayer"
                 )
             }
         }
@@ -5053,12 +5302,12 @@ object CineStreamExtractors {
                     val subUrl = track.file
                     val subLabel = track.label ?: "Unknown"
 
-                    if (subUrl != null) {
-                        subtitleCallback.invoke(
-                            newSubtitleFile(
-                                subLabel,
-                                subUrl
-                            )
+                    if (!subUrl.isNullOrBlank()) {
+                        mySubtitleCallback(
+                            subLabel,
+                            subUrl,
+                            subtitleCallback,
+                            "Vidup"
                         )
                     }
                 }

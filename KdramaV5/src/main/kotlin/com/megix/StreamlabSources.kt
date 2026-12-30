@@ -719,8 +719,10 @@ suspend fun CineStreamExtractors.invokeF3(
     }
 }
 
-// ── F8 · bingebang.sx ────────────────────────────────────────────────
+// ── F8 · bingebang.sx (RETIRADO del registro en v512; código dormido) ──
 private const val F8_TAG = "StreamlabF8"
+private const val F8_HTTP_TIMEOUT_MS = 8_000L
+private const val F8_PIPELINE_TIMEOUT_MS = 15_000L
 private val f8Bases = arrayOf("https://bingebang.sx", "https://bingebang.st")
 private const val F8_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
     "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
@@ -833,9 +835,10 @@ private val f8Cache = object {
 private val f8Mutex = Mutex()
 
 /**
- * GET de F8 a través de `cfGet` (CloudflareKiller con la WebView de Android).
- * No se pasa User-Agent: `cfGet` aplica `CF_BYPASS_USER_AGENT` en todas las
- * llamadas, coherente con la cookie de la WebView que resuelve el challenge.
+ * GET directo de F8 sin `cfGet`/CloudflareKiller/WebView (retirado en v512).
+ * Un 403/503 de Cloudflare se registra como `bloqueado_cf` y se sale con
+ * timeout corto; el provider ya no está en el registro. Ver backlog
+ * `docs/MEJORAS_PENDIENTES.md` (F8/BingeBang + Cloudflare).
  */
 private suspend fun CineStreamExtractors.f8Get(
     url: String,
@@ -843,22 +846,31 @@ private suspend fun CineStreamExtractors.f8Get(
     accept: String = "application/json, text/plain, */*",
     referer: String? = null,
 ): String? {
-    val h = mutableMapOf("Accept" to accept)
+    val h = mutableMapOf(
+        "Accept" to accept,
+        "User-Agent" to F8_UA,
+    )
     if (referer != null) h["Referer"] = referer
     h.putAll(headers)
     return try {
-        val res = cfGet(url, h, allowRedirects = true)
+        val res = app.get(
+            url,
+            headers = h,
+            allowRedirects = true,
+            timeout = F8_HTTP_TIMEOUT_MS,
+        )
         if (res.code == 200) {
             res.text
         } else {
+            res.body.close()
             val cf = if (res.code == 403 || res.code == 503) " (bloqueado_cf)" else ""
-            Log.d(F8_TAG, "HTTP ${res.code} en ${redactUrl(url)}$cf")
+            appLog(F8_TAG, "HTTP ${res.code} en ${redactUrl(url)}$cf")
             null
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.d(F8_TAG, "GET falló ${redactUrl(url)}: ${e.message}")
+        appLog(F8_TAG, "GET falló ${redactUrl(url)}: ${e.javaClass.simpleName}")
         null
     }
 }
@@ -872,10 +884,10 @@ private suspend fun CineStreamExtractors.f8SearchOnce(
         val results = try {
             JSONObject(body).optJSONArray("results")
         } catch (e: Exception) {
-            Log.d(F8_TAG, "search sin JSON en $base: ${e.message}")
+            appLog(F8_TAG, "search sin JSON en $base: ${e.message}")
             continue
         } ?: continue
-        Log.d(F8_TAG, "search ok $base results=${results.length()}")
+        appLog(F8_TAG, "search ok $base results=${results.length()}")
         val cands = mutableListOf<F8Candidate>()
         for (i in 0 until results.length()) {
             val r = results.optJSONObject(i) ?: continue
@@ -919,11 +931,11 @@ private suspend fun CineStreamExtractors.f8Search(
                     }
             )
         ranked.firstOrNull()?.let {
-            Log.d(F8_TAG, "match slug=${it.slug} score=${it.score} year=${it.year}")
+            appLog(F8_TAG, "match slug=${it.slug} score=${it.score} year=${it.year}")
             return it
         }
     }
-    Log.d(F8_TAG, "sin candidato fiable (wantTv=$wantTv year=$year)")
+    appLog(F8_TAG, "sin candidato fiable (wantTv=$wantTv year=$year)")
     return null
 }
 
@@ -958,15 +970,15 @@ private suspend fun CineStreamExtractors.f8Collect(
             val html = f8Get(playUrl, accept = "text/html", referer = "$base/") ?: continue
             val cfg = f8DecryptXor(html)
             if (cfg == null) {
-                Log.d(F8_TAG, "play sin config XOR en $base")
+                appLog(F8_TAG, "play sin config XOR en $base")
                 continue
             }
             val ticket = f8TicketRegex.find(cfg)?.groupValues?.get(1)
             if (ticket.isNullOrBlank()) {
-                Log.d(F8_TAG, "play sin ticket en $base")
+                appLog(F8_TAG, "play sin ticket en $base")
                 continue
             }
-            Log.d(F8_TAG, "play ok $base (ticket ${ticket.length} chars)")
+            appLog(F8_TAG, "play ok $base (ticket ${ticket.length} chars)")
             val ph = mapOf(
                 "Referer" to playUrl,
                 "Origin" to base,
@@ -977,11 +989,11 @@ private suspend fun CineStreamExtractors.f8Collect(
             val payload = try {
                 JSONObject(f8DecryptPayload(sourcesBody, ticket))
             } catch (e: Exception) {
-                Log.d(F8_TAG, "sources JSON inválido en $base: ${e.message}")
+                appLog(F8_TAG, "sources JSON inválido en $base: ${e.message}")
                 continue
             }
             val servers = payload.optJSONArray("servers") ?: continue
-            Log.d(F8_TAG, "sources ok $base servers=${servers.length()}")
+            appLog(F8_TAG, "sources ok $base servers=${servers.length()}")
             for (i in 0 until servers.length()) {
                 val sv = servers.optJSONObject(i) ?: continue
                 val src = sv.optString("source_url")
@@ -1021,16 +1033,18 @@ private suspend fun CineStreamExtractors.f8Collect(
         val ordered = if (default != null) listOf(default) + streams.filter { it !== default } else streams
         val result = F8Result(ordered, subtitles.values.toList())
         f8Cache.set(cacheKey, result)
-        Log.d(F8_TAG, "play $slug s=${season ?: 1} e=$ep -> ${ordered.map { it.label }} subs=${result.subtitles.size}")
+        appLog(F8_TAG, "play $slug s=${season ?: 1} e=$ep -> ${ordered.map { it.label }} subs=${result.subtitles.size}")
         result
     }
 }
 
 /**
- * F8: búsqueda por título → play → config XOR (ticket) → `/api/player/sources`
- * → `/api/player/resolve` por server. Cifrado ChaCha-like con SHA-256
- * (port de waelum.js vía `f8.py`). Se emite un link por server; `Wezen` con
- * badge de duplicado F3 (ADR-14). URLs efímeras: siempre frescas, sin caché.
+ * F8 (DORMIDO, fuera del registro desde v512): búsqueda por título → play →
+ * config XOR (ticket) → `/api/player/sources` → `/api/player/resolve` por
+ * server. Cifrado ChaCha-like con SHA-256 (port de waelum.js vía `f8.py`).
+ * BingeBang responde challenge Cloudflare; la WebView de `cfGet` bloqueaba
+ * el Loading 60 s en tablet. Se conserva con HTTP directo y timeout corto
+ * (8 s/15 s) hasta decidir en otra sesión si es viable o se elimina.
  */
 // ── F2 · novahd.cc (MovieBox HLS HEVC) ──────────────────────────────
 private const val F2_TAG = "StreamlabF2"
@@ -1162,7 +1176,7 @@ suspend fun CineStreamExtractors.invokeF8(
     callback: (ExtractorLink) -> Unit,
 ) {
     if (title.isNullOrBlank() && originalTitle.isNullOrBlank()) return
-    withTimeout(90_000L) {
+    withTimeout(F8_PIPELINE_TIMEOUT_MS) {
         val wantTv = season != null
         val refYear = airedYear ?: year
         val cand = f8Search(title, originalTitle, wantTv, refYear) ?: return@withTimeout
@@ -1170,11 +1184,11 @@ suspend fun CineStreamExtractors.invokeF8(
         val result = f8Collect(cand.slug, season, ep)
         // Los subtítulos se emiten SIEMPRE desde el resultado (también en cache hit).
         result.subtitles.forEach { sub ->
-            mySubtitleCallback(sub.lang, sub.url, subtitleCallback)
+            mySubtitleCallback(sub.lang, sub.url, subtitleCallback, "F8")
         }
         result.streams.forEach { s ->
             val label = "F8 - BingeBang - ${s.label} - ${s.res}"
-            Log.d(F8_TAG, "emit ${s.label} ${s.res} url=${redactUrl(s.url)}")
+            appLog(F8_TAG, "emit ${s.label} ${s.res} url=${redactUrl(s.url)}")
             callback.invoke(newExtractorLink(label, label, s.url, s.type) {
                 headers = mapOf("Referer" to "${s.base}/", "User-Agent" to F8_UA)
                 quality = s.quality
