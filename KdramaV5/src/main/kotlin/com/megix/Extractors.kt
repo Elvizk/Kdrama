@@ -1084,7 +1084,7 @@ class FlixCloud : ExtractorApi() {
             requestBody = JSONObject().put("data", data)
                 .toString()
                 .toRequestBody("application/json".toMediaType()),
-            timeout = 10000L
+            timeout = HTTP_TIMEOUT_STANDARD_SECONDS
         )
 
         val resolvedJson = JSONObject(resolvedRes.text)
@@ -1115,7 +1115,7 @@ class FlixCloud : ExtractorApi() {
         val decrypted = app.post(
             "$multiDecryptAPI/dec-flixcloud?type=stream",
             requestBody = decryptBody.toRequestBody("application/json".toMediaType()),
-            timeout = 10000L
+            timeout = HTTP_TIMEOUT_STANDARD_SECONDS
         ).parsedSafe<ReAnimeStream>()?.result ?: return
 
         val videoHeaders = mapOf(

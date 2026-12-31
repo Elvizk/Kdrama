@@ -14,6 +14,14 @@ import java.util.Locale
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.megix.CineStreamExtractors.invokeAllSources
 import com.megix.CineStreamExtractors.invokeAnimes
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 
 class CineTmdbProvider: MainAPI() {
     override var name = "Kdrama TMDB"
@@ -68,7 +76,7 @@ class CineTmdbProvider: MainAPI() {
             val response = app.get(
                 "https://api.mdblist.com/lists/$username/$listName/items/$mediaType" +
                     "?limit=50&offset=$offset&append_to_response=poster&apikey=$mdblistApiKey",
-                timeout = 15000
+                timeout = 15L
             )
 
             // Rate limit validation
@@ -122,7 +130,7 @@ class CineTmdbProvider: MainAPI() {
             val json = app.get(
                 "$mydramaAPI$path?page=$page&per_page=100",
                 headers = mapOf("x-api-key" to mydramaApiKey),
-                timeout = 15000
+                timeout = 15L
             ).text
 
             val errorResp = tryParseJson<MyDramaErrorResponse>(json)
@@ -166,7 +174,7 @@ class CineTmdbProvider: MainAPI() {
 
         val response = app.get(
             "$apiUrl/$data&without_keywords=$adultKeywords$blExtra&page=$page",
-            timeout = 10000
+            timeout = HTTP_TIMEOUT_SLOW_SECONDS
         )
         if (response.code == 429) {
             Log.w("CineTmdb", "TMDB HTTP 429: Rate limit exceeded")
@@ -400,43 +408,122 @@ class CineTmdbProvider: MainAPI() {
 
         val year = res.airedYear ?: res.year
         val seasonYear = res.year ?: res.airedYear
-        val dedupedSubtitleCallback = dedupeSubtitleCallback(subtitleCallback)
-
-        runAllAsync(
-            {
-                invokeAllSources(
-                    AllLoadLinksData(
-                        res.title,
-                        res.imdbId,
-                        res.id,
-                        res.aniId?.toIntOrNull(),
-                        null,
-                        null,
-                        year,
-                        seasonYear,
-                        res.season,
-                        res.episode,
-                        res.isAnime,
-                        res.isBollywood,
-                        res.isAsian,
-                        res.isCartoon,
-                        res.orgTitle,
-                        null,
-                        null,
-                        null,
-                        null,
-                    ),
-                    dedupedSubtitleCallback,
-                    callback
-                )
-            },
-            {
-                if (res.isAnime) {
-                    val (aniId, malId) = convertTmdbToAnimeId(res.title, res.date, res.airedDate, if (res.season == null) TvType.AnimeMovie else TvType.Anime)
-                    invokeAnimes(malId, aniId, res.episode, res.airedYear, "imdb", dedupedSubtitleCallback, callback)
-                }
+        val session = LoadLinksSession.start(res.season, res.episode, res.isAnime)
+        val sessionSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
+            if (session.onSubtitle()) {
+                subtitleCallback(sub)
+            } else {
+                appLog(LOAD_LINK_TAG, "late-drop session=${session.id} kind=sub")
             }
+        }
+        val sessionCallback: (ExtractorLink) -> Unit = { link ->
+            if (session.onLink()) {
+                callback(link)
+            } else {
+                appLog(LOAD_LINK_TAG, "late-drop session=${session.id} kind=link")
+            }
+        }
+        val dedupedSubtitleCallback = dedupeSubtitleCallback(sessionSubtitleCallback)
+
+        appLog(
+            LOAD_LINK_TAG,
+            "start session=${session.id} season=${res.season ?: "-"} episode=${res.episode ?: "-"} " +
+                "anime=${res.isAnime} deadlineMs=$GLOBAL_LINK_DEADLINE_MS providerTimeoutMs=$PROVIDER_TIMEOUT_MS"
         )
+        var outcome = "ok"
+        // El trabajo corre en un scope propio para poder volver en el deadline aunque
+        // algun proveedor ignore la cancelacion cooperativa; sus callbacks se cortan
+        // cerrando la sesion y el job se cancela sin bloquear loadLinks.
+        val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val loadJob = loadScope.async {
+            coroutineScope {
+                val sources = async {
+                    invokeAllSources(
+                        AllLoadLinksData(
+                            res.title,
+                            res.imdbId,
+                            res.id,
+                            res.aniId?.toIntOrNull(),
+                            null,
+                            null,
+                            year,
+                            seasonYear,
+                            res.season,
+                            res.episode,
+                            res.isAnime,
+                            res.isBollywood,
+                            res.isAsian,
+                            res.isCartoon,
+                            res.orgTitle,
+                            null,
+                            null,
+                            null,
+                            null,
+                        ),
+                        dedupedSubtitleCallback,
+                        sessionCallback,
+                        session.id
+                    )
+                }
+                val anime = if (res.isAnime) {
+                    async {
+                        val (aniId, malId) = convertTmdbToAnimeId(
+                            res.title,
+                            res.date,
+                            res.airedDate,
+                            if (res.season == null) TvType.AnimeMovie else TvType.Anime
+                        )
+                        invokeAnimes(
+                            malId,
+                            aniId,
+                            res.episode,
+                            res.airedYear,
+                            "imdb",
+                            dedupedSubtitleCallback,
+                            sessionCallback,
+                            session.id
+                        )
+                    }
+                } else {
+                    null
+                }
+                sources.await()
+                anime?.await()
+                Unit
+            }
+        }
+        try {
+            val completed = withTimeoutOrNull(GLOBAL_LINK_DEADLINE_MS) {
+                loadJob.await()
+                true
+            }
+            if (completed == null) {
+                outcome = "deadline"
+                appLog(
+                    LOAD_LINK_TAG,
+                    "deadline session=${session.id} deadlineMs=$GLOBAL_LINK_DEADLINE_MS"
+                )
+            }
+        } catch (e: CancellationException) {
+            outcome = "cancelled"
+            throw e
+        } catch (e: Throwable) {
+            outcome = "error:${e.javaClass.simpleName}"
+            appLog(
+                LOAD_LINK_TAG,
+                "load-error session=${session.id} error=${e.javaClass.simpleName}"
+            )
+        } finally {
+            session.close()
+            loadJob.cancel()
+            loadScope.cancel()
+            appLog(
+                LOAD_LINK_TAG,
+                "end session=${session.id} outcome=$outcome durationMs=${session.elapsedMs()} " +
+                    "links=${session.linkCount()} subs=${session.subtitleCount()} " +
+                    "firstLinkMs=${session.firstLinkMs() ?: "-"}"
+            )
+        }
 
         return true
     }

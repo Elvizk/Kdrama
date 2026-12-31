@@ -1,7 +1,9 @@
 import org.jetbrains.kotlin.konan.properties.Properties
 import java.io.FileInputStream
 
-version = 512
+val pluginVersion = 513
+
+version = pluginVersion
 
 cloudstream {
     language = "en"
@@ -20,6 +22,7 @@ cloudstream {
 android {
     buildFeatures.buildConfig = true
     defaultConfig {
+        buildConfigField("int", "PLUGIN_VERSION", pluginVersion.toString())
         try {
             val properties = Properties()
             properties.load(FileInputStream(project.rootProject.file("local.properties")))

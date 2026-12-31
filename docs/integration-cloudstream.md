@@ -39,7 +39,24 @@ Respuesta `results[]` (ver sección Architecture de AGENTS.md). El provider mape
 |--------|--------|
 | `errorResp.error == true` | `throw ErrorLoadingException("$msg (retry in ${retry}s)")` |
 | JSON inválido | `throw ErrorLoadingException("Invalid MyDramaList response")` |
-| HTTP timeout | `app.get(..., timeout = 15000)` → 15s |
+| HTTP timeout | `app.get(..., timeout = 15L)` → 15s (NiceHttp usa segundos) |
+
+### Timeouts (v513)
+
+NiceHttp interpreta `timeout` en **segundos** (OkHttp call/connect/read/write). Presupuesto central en `CineStreamUtils.kt`:
+
+| Constante | Valor | Uso |
+|-----------|-------|-----|
+| `GLOBAL_LINK_DEADLINE_MS` | 110 s | deadline de `loadLinks` (menor que los 120 s de CloudStream) |
+| `PROVIDER_TIMEOUT_MS` | 20 s | cap por proveedor (`withTimeoutOrNull`, ms) |
+| `MAX_PROVIDER_CONCURRENCY` | 16 | concurrencia efectiva de proveedores |
+| `HTTP_TIMEOUT_BRIEF_SECONDS` | 4 s | llamadas no fatales, enc-dec por intento, redirects, mirrors F3 |
+| `HTTP_TIMEOUT_MIRROR_SECONDS` | 5 s | cada base/mirror en F5/F6 |
+| `HTTP_TIMEOUT_FAST_SECONDS` | 6 s | búsquedas y sondeos cortos |
+| `HTTP_TIMEOUT_STANDARD_SECONDS` | 8 s | petición normal de proveedor y fetch de subtítulos |
+| `HTTP_TIMEOUT_SLOW_SECONDS` | 10 s | JSON pesado / API de streams |
+
+`SUBTITLE_PIPELINE_TIMEOUT_MS` = 15 s (ms) y `SUBTITLE_FETCH_TIMEOUT_SECONDS` = 8 s.
 
 ## MDbList (Movies)
 

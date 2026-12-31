@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 @CloudstreamPlugin
 open class CineStream: Plugin() {
     override fun load(context: Context) {
+        appLog(INIT_LOG_TAG, "plugin=KdramaV5 version=${BuildConfig.PLUGIN_VERSION} load-start")
 
         // Load dynamic API URLs once
         runBlocking { init() }
@@ -64,5 +65,6 @@ open class CineStream: Plugin() {
                 MainActivity.reloadHomeEvent.invoke(true)
             }
         }
+        appLog(INIT_LOG_TAG, "plugin=KdramaV5 version=${BuildConfig.PLUGIN_VERSION} load-ready")
     }
 }

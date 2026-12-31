@@ -83,7 +83,7 @@ private val f6SpaceRegex = Regex("\\s+")
 private suspend fun f6Get(path: String): String? {
     for (base in f6Bases) {
         try {
-            val response = app.get(base + path, timeout = 20_000L)
+            val response = app.get(base + path, timeout = HTTP_TIMEOUT_MIRROR_SECONDS)
             if (response.code == 200 && response.text.contains("<")) return response.text
         } catch (e: Exception) {
             Log.d(F6_TAG, "GET falló en ${redactUrl(base + path)}: ${e.message}")
@@ -307,7 +307,7 @@ suspend fun CineStreamExtractors.invokeF7(
         }
         val playerHtml = try {
             // Como en f7.py: Referer del sitio (base canónica de la receta).
-            app.get(playerPage, headers = mapOf("Referer" to "$F6_BASE/"), timeout = 15_000L).text
+            app.get(playerPage, headers = mapOf("Referer" to "$F6_BASE/"), timeout = HTTP_TIMEOUT_STANDARD_SECONDS).text
         } catch (e: Exception) {
             Log.d(F7_TAG, "player falló: ${e.message}")
             return@withTimeout
@@ -359,7 +359,7 @@ private val f5DataSrcRegex = Regex("""\bdata-src\s*=\s*["']https?://""", RegexOp
 private suspend fun f5Get(path: String): String? {
     for (base in arrayOf("https://v3.oppadrama.cc", "https://v2.oppadrama.cc", "https://oppadrama.cc")) {
         try {
-            val response = app.get(base + path, timeout = 20_000L)
+            val response = app.get(base + path, timeout = HTTP_TIMEOUT_MIRROR_SECONDS)
             if (response.code == 200 && response.text.contains("<")) return response.text
         } catch (e: Exception) {
             Log.d(F5_TAG, "GET falló en ${redactUrl(base + path)}: ${e.message}")
@@ -445,6 +445,7 @@ suspend fun CineStreamExtractors.invokeF5(
                     "device" to "web",
                     "codecs" to listOf("av01.0.09M.10", "hvc1.1.6.L123.B0"),
                 ),
+                timeout = HTTP_TIMEOUT_STANDARD_SECONDS,
             )
         } catch (e: Exception) {
             Log.d(F5_TAG, "POST api/stream falló: ${e.message}")
@@ -550,7 +551,7 @@ private suspend fun f3Request(
     val path = "/api/stream?type=tv&id=$tmdb&season=${season ?: 1}&episode=$ep" +
         (provider?.let { "&provider=$it" } ?: "")
     return try {
-        val response = app.get(mirror + path, headers = f3Headers, timeout = 20_000L)
+        val response = app.get(mirror + path, headers = f3Headers, timeout = HTTP_TIMEOUT_BRIEF_SECONDS)
         if (response.code == 200) JSONObject(response.text) else null
     } catch (e: Exception) {
         Log.d(F3_TAG, "GET falló en ${mirror.removePrefix("https://")}: ${e.message}")
@@ -721,7 +722,7 @@ suspend fun CineStreamExtractors.invokeF3(
 
 // ── F8 · bingebang.sx (RETIRADO del registro en v512; código dormido) ──
 private const val F8_TAG = "StreamlabF8"
-private const val F8_HTTP_TIMEOUT_MS = 8_000L
+private const val F8_HTTP_TIMEOUT_SECONDS = HTTP_TIMEOUT_STANDARD_SECONDS
 private const val F8_PIPELINE_TIMEOUT_MS = 15_000L
 private val f8Bases = arrayOf("https://bingebang.sx", "https://bingebang.st")
 private const val F8_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -857,7 +858,7 @@ private suspend fun CineStreamExtractors.f8Get(
             url,
             headers = h,
             allowRedirects = true,
-            timeout = F8_HTTP_TIMEOUT_MS,
+            timeout = F8_HTTP_TIMEOUT_SECONDS,
         )
         if (res.code == 200) {
             res.text
@@ -1097,13 +1098,13 @@ private suspend fun f2Collect(tmdb: Int, season: Int?, ep: Int): List<F2Stream> 
         try {
             // /api/config declara flags/seguridad; su fallo no es fatal.
             try {
-                app.get("$F2_BASE/api/config", headers = headers, timeout = 15_000L)
+                app.get("$F2_BASE/api/config", headers = headers, timeout = HTTP_TIMEOUT_BRIEF_SECONDS)
             } catch (e: Exception) {
                 Log.d(F2_TAG, "config falló (no fatal): ${e.message}")
             }
             val path = if (season == null) "/api/sources?type=movie&tmdbId=$tmdb"
             else "/api/sources?type=show&tmdbId=$tmdb&season=$season&episode=$ep"
-            val response = app.get(F2_BASE + path, headers = headers, timeout = 20_000L)
+            val response = app.get(F2_BASE + path, headers = headers, timeout = HTTP_TIMEOUT_STANDARD_SECONDS)
             if (response.code == 200) {
                 val data = JSONObject(response.text)
                 var sources = data.optJSONArray("sources")

@@ -22,6 +22,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Network
 import java.net.*
@@ -42,6 +43,9 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 // Security & Crypto
 import java.security.MessageDigest
@@ -234,6 +238,245 @@ fun appLog(tag: String, message: String) {
     }
 }
 
+const val INIT_LOG_TAG = "KdramaInit"
+const val LOAD_LINK_TAG = "KdramaLoad"
+
+/** Deadline propio por debajo del timeout de 120 s que CloudStream aplica a loadLinks. */
+const val GLOBAL_LINK_DEADLINE_MS = 110_000L
+const val PROVIDER_TIMEOUT_MS = 20_000L
+const val MAX_PROVIDER_CONCURRENCY = 16
+
+/**
+ * NiceHttp `timeout` se expresa en SEGUNDOS (OkHttp call/connect/read/write).
+ * Pasar milisegundos aqui equivale a horas: usar siempre estos alias.
+ * El presupuesto total de cada proveedor es [PROVIDER_TIMEOUT_MS] (20 s).
+ */
+const val HTTP_TIMEOUT_BRIEF_SECONDS = 4L       // no fatal / por intento de cifrado
+const val HTTP_TIMEOUT_MIRROR_SECONDS = 5L      // cada base/mirror de una lista de fallback
+const val HTTP_TIMEOUT_FAST_SECONDS = 6L        // busquedas y sondeos cortos
+const val HTTP_TIMEOUT_STANDARD_SECONDS = 8L    // peticion normal de proveedor
+const val HTTP_TIMEOUT_SLOW_SECONDS = 10L       // JSON pesado / API de streams
+
+private val loadSessionSequence = AtomicInteger(0)
+
+/** Metricas de una sesion de loadLinks; no registra URLs ni cabeceras. */
+class LoadLinksSession(
+    val id: String,
+    val season: Int?,
+    val episode: Int?,
+    val isAnime: Boolean,
+) {
+    private val startNanos = System.nanoTime()
+    private val links = AtomicInteger(0)
+    private val subtitles = AtomicInteger(0)
+    private val firstLinkNanos = AtomicLong(0L)
+    private val open = AtomicBoolean(true)
+
+    fun isOpen(): Boolean = open.get()
+
+    fun close() {
+        open.set(false)
+    }
+
+    fun onLink(): Boolean {
+        if (!open.get()) return false
+        links.incrementAndGet()
+        firstLinkNanos.compareAndSet(0L, System.nanoTime())
+        return true
+    }
+
+    fun onSubtitle(): Boolean {
+        if (!open.get()) return false
+        subtitles.incrementAndGet()
+        return true
+    }
+
+    fun elapsedMs(): Long = (System.nanoTime() - startNanos) / 1_000_000L
+
+    fun firstLinkMs(): Long? {
+        val at = firstLinkNanos.get()
+        return if (at == 0L) null else (at - startNanos) / 1_000_000L
+    }
+
+    fun linkCount(): Int = links.get()
+
+    fun subtitleCount(): Int = subtitles.get()
+
+    companion object {
+        fun start(season: Int?, episode: Int?, isAnime: Boolean): LoadLinksSession {
+            val seq = loadSessionSequence.incrementAndGet()
+            return LoadLinksSession("$seq-${System.currentTimeMillis() % 100_000}", season, episode, isAnime)
+        }
+    }
+}
+
+/** Metricas por proveedor para diagnostico de tiempos y rendimiento. */
+class ProviderMetrics(val key: String, val displayName: String) {
+    private val startNanos = AtomicLong(0L)
+    private val firstLinkNanos = AtomicLong(0L)
+    private val links = AtomicInteger(0)
+    private val subtitles = AtomicInteger(0)
+    private val active = AtomicBoolean(false)
+    private val deadlineNanos = AtomicLong(0L)
+
+    fun markStarted() {
+        val now = System.nanoTime()
+        links.set(0)
+        subtitles.set(0)
+        firstLinkNanos.set(0L)
+        startNanos.set(now)
+        deadlineNanos.set(now + PROVIDER_TIMEOUT_MS * 1_000_000L)
+        active.set(true)
+    }
+
+    fun markFinished() {
+        active.set(false)
+    }
+
+    private fun canEmit(): Boolean =
+        active.get() && System.nanoTime() <= deadlineNanos.get()
+
+    fun onLink(): Boolean {
+        if (!canEmit()) return false
+        links.incrementAndGet()
+        firstLinkNanos.compareAndSet(0L, System.nanoTime())
+        return true
+    }
+
+    fun onSubtitle(): Boolean {
+        if (!canEmit()) return false
+        subtitles.incrementAndGet()
+        return true
+    }
+
+    fun elapsedMs(): Long {
+        val started = startNanos.get()
+        return if (started == 0L) 0L else (System.nanoTime() - started) / 1_000_000L
+    }
+
+    fun firstLinkMs(): Long? {
+        val started = startNanos.get()
+        val first = firstLinkNanos.get()
+        return if (started == 0L || first == 0L) null else (first - started) / 1_000_000L
+    }
+
+    fun linkCount(): Int = links.get()
+
+    fun subtitleCount(): Int = subtitles.get()
+}
+
+class ProviderTask(
+    val key: String,
+    val displayName: String,
+    val metrics: ProviderMetrics,
+    val action: suspend () -> Unit,
+)
+
+/**
+ * Entrega un enlace solo si la tarea del proveedor sigue activa. Si el
+ * proveedor vencio por timeout/deadline y logro emitir tarde, se descarta.
+ */
+fun forwardProviderLink(
+    metrics: ProviderMetrics,
+    link: ExtractorLink,
+    callback: (ExtractorLink) -> Unit,
+) {
+    if (metrics.onLink()) {
+        callback(link)
+    } else {
+        appLog(LOAD_LINK_TAG, "late-drop key=${metrics.key} kind=link")
+    }
+}
+
+fun forwardProviderSubtitle(
+    metrics: ProviderMetrics,
+    subtitle: SubtitleFile,
+    subtitleCallback: (SubtitleFile) -> Unit,
+) {
+    if (metrics.onSubtitle()) {
+        subtitleCallback(subtitle)
+    } else {
+        appLog(LOAD_LINK_TAG, "late-drop key=${metrics.key} kind=sub")
+    }
+}
+
+/**
+ * Ejecuta tareas de proveedores con concurrencia limitada y timeout individual.
+ * El deadline global se aplica en loadLinks alrededor de todas las tareas.
+ */
+suspend fun runProviderTasksAsync(
+    concurrency: Int = Settings.getConcurrency(),
+    tasks: List<ProviderTask>,
+    sessionId: String? = null,
+) = supervisorScope {
+    if (tasks.isEmpty()) return@supervisorScope
+    val configuredConcurrency = concurrency.coerceAtLeast(1)
+    val effectiveConcurrency = configuredConcurrency
+        .coerceAtMost(MAX_PROVIDER_CONCURRENCY)
+        .coerceAtMost(tasks.size)
+    appLog(
+        LOAD_LINK_TAG,
+        "providers session=${sessionId ?: "-"} tasks=${tasks.size} " +
+            "configuredConcurrency=$configuredConcurrency effectiveConcurrency=$effectiveConcurrency " +
+            "providerTimeoutMs=$PROVIDER_TIMEOUT_MS"
+    )
+    val semaphore = Semaphore(effectiveConcurrency)
+    tasks.map { task ->
+        async<Unit>(Dispatchers.IO) {
+            semaphore.withPermit {
+                val metrics = task.metrics
+                metrics.markStarted()
+                appLog(
+                    LOAD_LINK_TAG,
+                    "provider-start session=${sessionId ?: "-"} key=${task.key} provider=${task.displayName}"
+                )
+                var outcome = "ok"
+                try {
+                    val completed = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        try {
+                            task.action()
+                            true
+                        } catch (e: CancellationException) {
+                            // El timeout interno o el deadline global cancelan esta corrutina:
+                            // se propaga para que withTimeoutOrNull devuelva null.
+                            if (!isActive) throw e
+                            outcome = "cancelled"
+                            true
+                        } catch (e: Throwable) {
+                            outcome = "error:${e.javaClass.simpleName}"
+                            appLog(
+                                LOAD_LINK_TAG,
+                                "provider-error session=${sessionId ?: "-"} key=${task.key} " +
+                                    "error=${e.javaClass.simpleName}"
+                            )
+                            true
+                        }
+                    }
+                    if (completed == null) {
+                        outcome = "timeout"
+                        appLog(
+                            LOAD_LINK_TAG,
+                            "provider-timeout session=${sessionId ?: "-"} key=${task.key} " +
+                                "timeoutMs=$PROVIDER_TIMEOUT_MS"
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    outcome = if (isActive) "cancelled" else "deadline"
+                    throw e
+                } finally {
+                    metrics.markFinished()
+                    appLog(
+                        LOAD_LINK_TAG,
+                        "provider-end session=${sessionId ?: "-"} key=${task.key} outcome=$outcome " +
+                            "durationMs=${metrics.elapsedMs()} links=${metrics.linkCount()} " +
+                            "subs=${metrics.subtitleCount()} firstLinkMs=${metrics.firstLinkMs() ?: "-"}"
+                    )
+                }
+            }
+        }
+    }.awaitAll()
+}
+
 suspend fun mySubtitleCallback(
     lang: String? = null,
     url: String,
@@ -315,7 +558,7 @@ suspend fun getTvdbData(tvType: String, imdbId: String? = null): ExtractedMediaD
     if (imdbId == null) return null
     val primaryUrl = "https://aiometadata.elfhosted.com/stremio/9197a4a9-2f5b-4911-845e-8704c520bdf7/meta/$tvType/$imdbId.json"
     var jsonText = try {
-        app.get(primaryUrl, timeout = 6L).text
+        app.get(primaryUrl, timeout = HTTP_TIMEOUT_FAST_SECONDS).text
     } catch (e: Exception) {
         ""
     }
@@ -323,7 +566,7 @@ suspend fun getTvdbData(tvType: String, imdbId: String? = null): ExtractedMediaD
     if (jsonText.isEmpty()) {
         val fallbackUrl = "https://94c8cb9f702d-tmdb-addon.baby-beamup.club/meta/$tvType/$imdbId.json"
         jsonText = try {
-            app.get(fallbackUrl, timeout = 6L).text
+            app.get(fallbackUrl, timeout = HTTP_TIMEOUT_FAST_SECONDS).text
         } catch (e: Exception) {
             ""
         }
@@ -541,7 +784,7 @@ fun getUrlTitle(str: String?): String {
 suspend fun returnWorkingUrl(urls: List<String>): String? {
     for (url in urls) {
         try {
-            val res = app.head(url, timeout = 30000L, allowRedirects = false)
+            val res = app.head(url, timeout = HTTP_TIMEOUT_FAST_SECONDS, allowRedirects = false)
             if (res.code == 200) {
                 return url
             }
@@ -664,7 +907,7 @@ suspend fun resolveFinalUrl(startUrl: String): String? {
 
     while (loopCount < maxRedirects) {
         try {
-            val res = app.head(currentUrl, allowRedirects = false, timeout = 2500L)
+            val res = app.head(currentUrl, allowRedirects = false, timeout = HTTP_TIMEOUT_BRIEF_SECONDS)
             if (res.code == 200 || res.code in 300..399) {
                 val location = res.headers.get("Location")
                 if(location.isNullOrEmpty()) break
@@ -725,7 +968,7 @@ suspend fun getHindMoviezLinks(
     val fileSize = doc.select("div.container p:contains(Size:)").text().substringAfter("Size: ")
     val simplifiedTitle = getSimplifiedTitle(name + fileSize)
     val link = doc.select("a.btn-info").attr("href")
-    val document = app.get(link, timeout = 30000L).document
+    val document = app.get(link, timeout = HTTP_TIMEOUT_STANDARD_SECONDS).document
 
     document.select("a.button").safeAmap {
         val source = it.attr("href")
